@@ -8,6 +8,13 @@ BM6: request d1 55 07 00..; reply (decrypted)
   [0:3] d1 55 07   [3] temp sign (1 = negative)   [4] temp C
   [5] state (0 ok, 1 low voltage, 2 charging)   [6] SoC %
   [7:9] voltage u16 BE /100   [9:11], [11:13] rapid accel/decel counters
+  Some units first answer with the exact block d15507ff + 12 zero bytes, an
+  acknowledgement ("measurements follow"; antonkostryukov/bm6-ble-protocol)
+  that decodes as 0 V / 0 C / 0 % (seen live 2026-11-28). The real reply
+  may follow, or may need the request again (fl4p/batmon-ha #412 and a999a5b,
+  Zwer2k/BM6 1.0.7). So the sentinel is ignored, we wait briefly, resend
+  on the same subscription, and finally resend with the write before the
+  subscribe, the order batmon-ha found works on Battery Guard units.
 
 BM2: streams after subscribing, no request. Reading packet (decrypted):
   [0] F5   [1:3] u16 BE >> 4 = centivolts (12 bits)   low nibble of [2] = unknown status
@@ -59,7 +66,10 @@ BM2_KEY = b"leagend\xff\xfe1882466"
 
 REQ_REALTIME = bytes.fromhex("d1550700000000000000000000000000")
 REPLY_REALTIME = bytes.fromhex("d15507")
+EMPTY_REALTIME = bytes.fromhex("d15507ff000000000000000000000000")
 REPLY_TIMEOUT = 10.0
+#: How long to wait for a real frame (after the request) before trying the next strategy.
+REALTIME_GRACE = 2.0
 #: BM2 streams; the interval isn't documented, so allow a generous wait.
 BM2_STREAM_TIMEOUT = 20.0
 BM2_READING = 0xF5
@@ -128,6 +138,8 @@ def parse_realtime(msg: bytes) -> Reading:
     """Parse a decrypted BM6 d15507 reply."""
     if len(msg) < 9 or msg[:3] != REPLY_REALTIME:
         raise DriverError(f"not a real-time reply: {msg.hex()}")
+    if msg[:16] == EMPTY_REALTIME:
+        raise DriverError("empty real-time reply (acknowledgement only)")
     temp = -msg[4] if msg[3] == 1 else msg[4]
     voltage = int.from_bytes(msg[7:9], "big") / 100
     reading = Reading(
@@ -257,32 +269,61 @@ class LeagendDriver(Driver):
         notify_char = find_char(client, SERVICE, want="notify", prefer=NOTIFY)
         write_char = find_char(client, SERVICE, want="write", prefer=WRITE)
         fut: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+        empty_replies = 0
 
         def on_notify(_char: object, data: bytearray) -> None:
+            nonlocal empty_replies
             raw = bytes(data)
             if len(raw) % 16:
                 self._trace("rx?", raw)
                 return
             msg = decrypt(raw, self._key)
             self._trace("rx", msg)
-            if msg[:3] == REPLY_REALTIME and not fut.done():
+            if msg[:16] == EMPTY_REALTIME:
+                empty_replies += 1
+            elif msg[:3] == REPLY_REALTIME and not fut.done():
                 fut.set_result(msg)
 
-        # Subscribe first, then ask, so the reply can't be missed.
-        await client.start_notify(notify_char, on_notify)
-        try:
+        async def request() -> None:
             self._trace("tx", REQ_REALTIME)
             await client.write_gatt_char(
                 write_char, encrypt(REQ_REALTIME, self._key), response=True
             )
-            try:
-                async with asyncio.timeout(REPLY_TIMEOUT):
-                    msg = await fut
-            except TimeoutError as err:
-                raise DriverError("no real-time reply") from err
+
+        async def wait(seconds: float) -> bool:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(fut), seconds)
+            return fut.done()
+
+        subscribed = False
+        try:
+            async with asyncio.timeout(REPLY_TIMEOUT):
+                # 1. Subscribe first, then ask, so the reply can't be missed.
+                await client.start_notify(notify_char, on_notify)
+                subscribed = True
+                await request()
+                # 2. Same subscription, ask again.
+                if not await wait(REALTIME_GRACE):
+                    await request()
+                # 3. Write before subscribing (batmon-ha's Battery Guard fix).
+                if not await wait(REALTIME_GRACE):
+                    with suppress(BleakError, EOFError):
+                        await client.stop_notify(notify_char)
+                    subscribed = False
+                    await request()
+                    await client.start_notify(notify_char, on_notify)
+                    subscribed = True
+                msg = await fut
+        except TimeoutError as err:
+            if empty_replies:
+                raise DriverError(
+                    f"only empty real-time replies ({empty_replies}), no measurement"
+                ) from err
+            raise DriverError("no real-time reply") from err
         finally:
-            with suppress(BleakError, EOFError):
-                await client.stop_notify(notify_char)
+            if subscribed:
+                with suppress(BleakError, EOFError):
+                    await client.stop_notify(notify_char)
         return parse_realtime(msg)
 
     async def _read_bm2(self, client: BleakClient) -> Reading:

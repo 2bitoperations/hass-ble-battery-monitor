@@ -203,23 +203,48 @@ def bm6_device(
     soc: int = 87,
     state: int = 2,
     history: list[tuple[float, int, int]] | None = None,
+    empty: str = "none",
 ) -> FakeClient:
-    """history: (volts, soc, temp) records, newest first."""
+    """history: (volts, soc, temp) records, newest first.
+
+    empty: how the d15507ff all-zero acknowledgement is sent before real readings.
+      none: never.  then_real: sentinel, real frame 30 ms later.
+      resend: first request gets only the sentinel.  always: only sentinels.
+      write_first: sentinel only while subscribed at write time; written while
+        unsubscribed, the real frame follows 30 ms later.
+    """
+    realtime_writes = 0
     svc = FakeService(
         uuid16("fff0"),
         [FakeChar(uuid16("fff3"), ["write"]), FakeChar(uuid16("fff4"), ["notify"])],
     )
 
     def on_write(client: FakeClient, _char: FakeChar, data: bytes) -> None:
+        nonlocal realtime_writes
         req = leagend.decrypt(data)
         if req[:3] == bytes.fromhex("d15507"):
+            realtime_writes += 1
+            subscribed = uuid16("fff4") in client._callbacks
+            if empty != "none" and subscribed:
+                client.notify("fff4", leagend.encrypt(leagend.EMPTY_REALTIME))
+            if (
+                empty == "always"
+                or (empty == "resend" and realtime_writes == 1)
+                or (empty == "write_first" and subscribed)
+            ):
+                return
             msg = (
                 bytes.fromhex("d15507")
                 + bytes([1 if temp < 0 else 0, abs(temp), state, soc])
                 + round(volts * 100).to_bytes(2, "big")
                 + b"\0" * 7
             )
-            client.notify("fff4", leagend.encrypt(msg))
+            if empty in ("then_real", "write_first"):
+                asyncio.get_running_loop().call_later(
+                    0.03, client.notify, "fff4", leagend.encrypt(msg)
+                )
+            else:
+                client.notify("fff4", leagend.encrypt(msg))
         elif req[:3] == bytes.fromhex("d15505") and history is not None:
             pages = req[7]
             recs = history[: pages * 256]

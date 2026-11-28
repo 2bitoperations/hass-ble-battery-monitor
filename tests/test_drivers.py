@@ -136,6 +136,33 @@ async def test_bm6_timeout(monkeypatch):
         await LeagendDriver("BM6").async_read(client)
 
 
+@pytest.mark.parametrize(("empty", "writes"), [("then_real", 1), ("resend", 2), ("write_first", 3)])
+async def test_bm6_skips_empty_realtime_ack(monkeypatch, empty, writes):
+    """d15507ff + zeros is an ack, not 0 V (seen live on a BM6, 2026-11-28)."""
+    monkeypatch.setattr(leagend, "REALTIME_GRACE", 0.1)
+    client = bm6_device(volts=12.64, temp=7, soc=81, state=0, empty=empty)
+    r = await LeagendDriver("BM6").async_read(client)
+    assert (r.voltage, r.temperature, r.soc, r.state) == (12.64, 7.0, 81, "ok")
+    assert len(client.writes) == writes
+    assert not client._callbacks  # unsubscribed afterwards
+
+
+async def test_bm6_only_empty_replies_is_an_error(monkeypatch):
+    monkeypatch.setattr(leagend, "REALTIME_GRACE", 0.05)
+    monkeypatch.setattr(leagend, "REPLY_TIMEOUT", 0.4)
+    client = bm6_device(empty="always")
+    with pytest.raises(DriverError, match="only empty real-time replies"):
+        await LeagendDriver("BM6").async_read(client)
+    assert len(client.writes) == 3
+
+
+def test_bm6_parse_rejects_empty_ack():
+    with pytest.raises(DriverError, match="empty"):
+        leagend.parse_realtime(leagend.EMPTY_REALTIME)
+    # The live capture, decrypted: exactly the sentinel.
+    assert bytes.fromhex("d15507ff000000000000000000000000") == leagend.EMPTY_REALTIME
+
+
 def test_leagend_keys_and_published_samples():
     assert (
         bytes([108, 101, 97, 103, 101, 110, 100, 255, 254, 48, 49, 48, 48, 48, 48, 57])
