@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
@@ -100,6 +101,26 @@ async def test_bk400_streaming_read():
     client2 = konnwei_device()
     await drv.async_read(client2)
     assert 0x0301 not in [struct.unpack_from(">H", w, 4)[0] for w in client2.writes]
+
+
+async def test_bk400_late_temperature_reply_is_used():
+    """Live 2026-11-29: 4B0C came back 5 s after 0B0C, past REPLY_TIMEOUT."""
+    drv = KonnweiDriver("BK400")
+    drv.logging_enabled = True  # log-state queries go unanswered, keeping the session open
+    client = konnwei_device(temp=20.3, temp_delay=0.4, answer={0x0203, 0x0301, 0x0100, 0x0B0C})
+    r = await drv.async_read(client)
+    assert r.temperature == 20.3
+
+
+async def test_bk400_temperature_held_briefly(monkeypatch):
+    drv = KonnweiDriver("BK400")
+    no_temp = {0x0203, 0x0301, 0x0100, 0x0B01}
+    assert (await drv.async_read(konnwei_device(temp=19.5))).temperature == 19.5
+    r = await drv.async_read(konnwei_device(answer=no_temp))
+    assert r.temperature == 19.5 and "temperature_age" in r.extra
+    now = time.time()
+    monkeypatch.setattr(konnwei.time, "time", lambda: now + konnwei.TEMP_HOLD + 1)
+    assert (await drv.async_read(konnwei_device(answer=no_temp))).temperature is None
 
 
 async def test_bk300_poll_fallback():

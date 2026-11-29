@@ -73,6 +73,9 @@ DOWNLOAD_TIMEOUT = 30.0
 REPLY_TIMEOUT = 3.0
 STREAM_WAIT = 4.0  # how long to wait for the BK400 voltage stream
 STREAM_COLLECT = 1.0  # after the first sample, keep listening this long
+#: Keep showing the last temperature this long when a poll's 4B0C reply is lost.
+#: On a marginal link it can come back 5 s after the request (seen 2026-11-29).
+TEMP_HOLD = 900.0
 MAX_VOLTS = 60.0
 
 
@@ -278,6 +281,8 @@ class KonnweiDriver(Driver):
         self.supports_history = model == "BK400"
         #: From the last poll: (collecting, end of the running schedule).
         self.log_state: dict[str, object] | None = None
+        #: Last good temperature and when it was read.
+        self._last_temp: tuple[float, float] | None = None
 
     @property
     def info(self) -> dict[str, str | int] | None:
@@ -331,12 +336,19 @@ class KonnweiDriver(Driver):
 
         if not volts:
             raise DriverError("no voltage received")
+        # A reply that arrived after its wait gave up still counts.
+        temp_frame = temp_frame or session.late.get(CMD_TEMPERATURE | 0x4000)
+        temperature = parse_temperature(temp_frame.payload) if temp_frame else None
+        extra: dict[str, object] = {"samples": len(volts), "other_samples": session.other_samples}
+        now = time.time()
+        if temperature is not None:
+            self._last_temp = (temperature, now)
+        elif self._last_temp is not None and now - self._last_temp[1] <= TEMP_HOLD:
+            temperature = self._last_temp[0]
+            extra["temperature_age"] = round(now - self._last_temp[1])
         recent = volts[-10:]
-        reading = Reading(
-            voltage=round(statistics.median(recent), 2),
-            temperature=parse_temperature(temp_frame.payload) if temp_frame else None,
-        )
-        reading.extra = {"samples": len(volts), "other_samples": session.other_samples}
+        reading = Reading(voltage=round(statistics.median(recent), 2), temperature=temperature)
+        reading.extra = extra
         return reading
 
     async def _read_log_state(self, session: _Session) -> None:
@@ -432,6 +444,8 @@ class _Session:
             self.write_response = True
         self.decoder = StreamDecoder()
         self.waiters: dict[int, asyncio.Future[Frame]] = {}
+        #: Replies that arrived with nobody waiting (e.g. after a timeout), by reply cmd.
+        self.late: dict[int, Frame] = {}
         self.volts: list[float] = []
         self.got_volts = asyncio.Event()
         self.other_samples: dict[int, int] = {}
@@ -490,6 +504,7 @@ class _Session:
                     fut.set_result(item)
                 else:
                     _LOGGER.debug("%s: unsolicited %r", self.client.address, item)
+                    self.late[item.cmd] = item
             else:
                 kind, v = item
                 if kind == 1 and 0.0 < v <= MAX_VOLTS:

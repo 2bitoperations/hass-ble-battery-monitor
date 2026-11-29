@@ -136,6 +136,7 @@ def konnwei_device(
     dev_name: bytes = b"BK400",
     answer: set[int] | None = None,
     log: KonnweiLog | None = None,
+    temp_delay: float = 0.0,
 ) -> FakeClient:
     """BK400 (streaming=True) or BK300-like (streaming=False, answers 0B0B).
 
@@ -186,7 +187,11 @@ def konnwei_device(
                 "fff1", konnwei_reply(0x4B0B, struct.pack("<H", round(volts * 100)) + b"\x02\x01")
             )
         elif cmd == 0x0B0C:
-            client.notify("fff1", konnwei_reply(0x4B0C, struct.pack("<h", round(temp * 100))))
+            reply = konnwei_reply(0x4B0C, struct.pack("<h", round(temp * 100)))
+            if temp_delay:
+                asyncio.get_running_loop().call_later(temp_delay, client.notify, "fff1", reply)
+            else:
+                client.notify("fff1", reply)
 
     return FakeClient("B4:00:00:00:12:34", [svc], on_write)
 
